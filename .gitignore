@@ -1,0 +1,18 @@
+# Ignore files larger than 100 MB
+/models/qwen2.5-3b-instruct-q4_k_m.gguf
+
+# Ignore virtual environments
+.venv/
+venv/
+ENV/
+
+# Ignore cache directories
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Ignore local caches and logs
+tally_cache.db
+*.log
