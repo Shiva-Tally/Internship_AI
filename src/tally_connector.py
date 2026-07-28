@@ -16,7 +16,7 @@ class TallyServerError(Exception):
     """Raised when Tally returns an internal error page or XML error."""
     pass
 
-def query_tally(port: int, xml_payload: str, timeout_seconds: float = 15.0, retries: int = 2) -> str:
+def query_tally(port: int, xml_payload: str, timeout_seconds: float = 120.0, retries: int = 1) -> str:
     """
     Sends an HTTP POST query to local TallyPrime on 127.0.0.1:port.
     Implements a bounded retry mechanism with backoff.
@@ -132,19 +132,30 @@ def parse_listofaccounts(xml_data: str, account_type: str) -> List[Dict[str, Any
                             except ValueError:
                                 pass
                     
+                    # Extract ALTERID for Delta Syncing
+                    alter_id = 0
+                    alter_node = elem.find("ALTERID")
+                    if alter_node is not None and alter_node.text:
+                        try:
+                            alter_id = int(alter_node.text.strip())
+                        except ValueError:
+                            pass
+                    
                     results.append({
                         "name": name,
                         "parent_group": parent,
-                        "closing_balance": closing_balance
+                        "closing_balance": closing_balance,
+                        "alter_id": alter_id
                     })
     except ET.ParseError as e:
         logger.error(f"Failed to parse XML response from Tally: {e}")
         # Return what we have or empty list
     return results
 
-def fetch_ledgers_from_tally(port: int) -> List[Dict[str, Any]]:
-    """Fetches all Ledgers from running TallyPrime."""
-    payload = """
+def fetch_ledgers_from_tally(port: int, last_alter_id: int = 0) -> List[Dict[str, Any]]:
+    """Fetches all Ledgers from running TallyPrime, optionally using Delta Syncing."""
+    alter_tag = f"<SVFROMALTERID>{last_alter_id}</SVFROMALTERID>" if last_alter_id > 0 else ""
+    payload = f"""
     <ENVELOPE>
       <HEADER>
         <TALLYREQUEST>Export Data</TALLYREQUEST>
@@ -156,6 +167,7 @@ def fetch_ledgers_from_tally(port: int) -> List[Dict[str, Any]]:
             <STATICVARIABLES>
               <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
               <ACCOUNTTYPE>Ledgers</ACCOUNTTYPE>
+              {alter_tag}
             </STATICVARIABLES>
           </REQUESTDESC>
         </EXPORTDATA>
@@ -165,9 +177,10 @@ def fetch_ledgers_from_tally(port: int) -> List[Dict[str, Any]]:
     xml_res = query_tally(port, payload, timeout_seconds=600.0)
     return parse_listofaccounts(xml_res, "LEDGER")
 
-def fetch_stock_items_from_tally(port: int) -> List[Dict[str, Any]]:
+def fetch_stock_items_from_tally(port: int, last_alter_id: int = 0) -> List[Dict[str, Any]]:
     """Fetches all Stock Items from running TallyPrime."""
-    payload = """
+    alter_tag = f"<SVFROMALTERID>{last_alter_id}</SVFROMALTERID>" if last_alter_id > 0 else ""
+    payload = f"""
     <ENVELOPE>
       <HEADER>
         <TALLYREQUEST>Export Data</TALLYREQUEST>
@@ -179,6 +192,7 @@ def fetch_stock_items_from_tally(port: int) -> List[Dict[str, Any]]:
             <STATICVARIABLES>
               <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
               <ACCOUNTTYPE>Stock Items</ACCOUNTTYPE>
+              {alter_tag}
             </STATICVARIABLES>
           </REQUESTDESC>
         </EXPORTDATA>
@@ -188,9 +202,10 @@ def fetch_stock_items_from_tally(port: int) -> List[Dict[str, Any]]:
     xml_res = query_tally(port, payload, timeout_seconds=600.0)
     return parse_listofaccounts(xml_res, "STOCKITEM")
 
-def fetch_groups_from_tally(port: int) -> List[Dict[str, Any]]:
-    """Fetches all Groups from running TallyPrime."""
-    payload = """
+def fetch_groups_from_tally(port: int, last_alter_id: int = 0) -> List[Dict[str, Any]]:
+    """Fetches all Ledger Groups from running TallyPrime."""
+    alter_tag = f"<SVFROMALTERID>{last_alter_id}</SVFROMALTERID>" if last_alter_id > 0 else ""
+    payload = f"""
     <ENVELOPE>
       <HEADER>
         <TALLYREQUEST>Export Data</TALLYREQUEST>
@@ -202,6 +217,7 @@ def fetch_groups_from_tally(port: int) -> List[Dict[str, Any]]:
             <STATICVARIABLES>
               <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
               <ACCOUNTTYPE>Groups</ACCOUNTTYPE>
+              {alter_tag}
             </STATICVARIABLES>
           </REQUESTDESC>
         </EXPORTDATA>
