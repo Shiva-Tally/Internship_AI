@@ -1,7 +1,7 @@
 import os
 import sys
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Set
 import xml.etree.ElementTree as ET
 
 # Add current workspace directory to Python path
@@ -16,10 +16,13 @@ logger = logging.getLogger(__name__)
 # Initialize the FastMCP server
 mcp = FastMCP("Tally Agentic API", dependencies=["requests"])
 
-def parse_tally_report_to_json(xml_str: str) -> List[Dict[str, str]]:
+def parse_tally_report_to_json(xml_str: str, start_tags: Optional[Set[str]] = None) -> List[Dict[str, str]]:
     """
     Parses a Tally read-only XML report into a flat list of dictionaries.
     Uses leaf-node grouping to convert complex Tally XML into JSON arrays.
+    
+    start_tags: leaf tags that mark the beginning of a new record. Defaults to
+    the bill/voucher tags used by the outstandings reports.
     """
     try:
         clean_xml = tally_connector.sanitize_xml(xml_str)
@@ -44,7 +47,8 @@ def parse_tally_report_to_json(xml_str: str) -> List[Dict[str, str]]:
     
     # Tally dumps sibling tags without parent wrappers. 
     # We identify the start of a new record based on known starting tags.
-    start_tags = {'BILLDATE', 'DSPVCHLEDACCOUNT', 'DSPVCHDATE'}
+    if start_tags is None:
+        start_tags = {'BILLDATE', 'DSPVCHLEDACCOUNT', 'DSPVCHDATE'}
     
     for tag, val in leaves:
         # If we hit a start tag that we already have, it means a new row has started!
@@ -61,6 +65,17 @@ def parse_tally_report_to_json(xml_str: str) -> List[Dict[str, str]]:
         records.append(current)
         
     return records
+
+def remap_record_keys(records: List[Dict[str, str]], key_map: Dict[str, str]) -> List[Dict[str, str]]:
+    """
+    Renames Tally's cryptic display tags (e.g. DSPCLDRAMTA) to stable, LLM-friendly
+    column names. Every output record contains every mapped key (missing values
+    become "") so PyArrow/DuckDB always sees a uniform schema.
+    """
+    return [
+        {friendly: rec.get(raw, "") for raw, friendly in key_map.items()}
+        for rec in records
+    ]
 
 @mcp.tool()
 def get_bills_receivable(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd") -> List[Dict[str, str]]:
@@ -108,6 +123,53 @@ def get_group_outstandings(group_name: str, port: int = 9000, company_name: str 
     static_vars = {"GROUPNAME": group_name, "SVCOMPANY": company_name}
     xml_res = tally_connector.execute_read_only_report(port, "Group Outstandings", static_vars)
     return parse_tally_report_to_json(xml_res)
+
+@mcp.tool()
+def get_trial_balance(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", from_date: str = "", to_date: str = "") -> List[Dict[str, str]]:
+    """
+    Fetches the Trial Balance (closing Debit/Credit per account group) for a period.
+    from_date/to_date are OPTIONAL Tally-format date strings (e.g. '1-Apr-24');
+    when omitted, Tally uses the company's current period.
+    Returns a JSON array of rows with keys: ACCOUNTNAME, CLOSINGDR, CLOSINGCR.
+    """
+    static_vars = {"SVCOMPANY": company_name}
+    if from_date:
+        static_vars["SVFROMDATE"] = from_date
+    if to_date:
+        static_vars["SVTODATE"] = to_date
+    xml_res = tally_connector.execute_read_only_report(port, "Trial Balance", static_vars)
+    
+    # Trial Balance rows all start with the account name display tag.
+    records = parse_tally_report_to_json(xml_res, start_tags={"DSPDISPNAME"})
+    key_map = {
+        "DSPDISPNAME": "ACCOUNTNAME",
+        "DSPCLDRAMTA": "CLOSINGDR",
+        "DSPCLCRAMTA": "CLOSINGCR",
+    }
+    return remap_record_keys(records, key_map)
+
+@mcp.tool()
+def get_stock_summary(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", to_date: str = "") -> List[Dict[str, str]]:
+    """
+    Fetches the Stock Summary (closing Quantity/Rate/Value per stock item or group).
+    to_date is an OPTIONAL Tally-format 'as of' date string (e.g. '31-Mar-25');
+    when omitted, Tally uses the company's current period.
+    Returns a JSON array of rows with keys: STOCKITEM, CLOSINGQTY, CLOSINGRATE, CLOSINGVALUE.
+    """
+    static_vars = {"SVCOMPANY": company_name}
+    if to_date:
+        static_vars["SVTODATE"] = to_date
+    xml_res = tally_connector.execute_read_only_report(port, "Stock Summary", static_vars)
+    
+    # Stock Summary rows all start with the item name display tag.
+    records = parse_tally_report_to_json(xml_res, start_tags={"DSPDISPNAME"})
+    key_map = {
+        "DSPDISPNAME": "STOCKITEM",
+        "DSPCLQTY": "CLOSINGQTY",
+        "DSPCLRATE": "CLOSINGRATE",
+        "DSPCLAMTA": "CLOSINGVALUE",
+    }
+    return remap_record_keys(records, key_map)
 
 if __name__ == "__main__":
     logger.info("Starting Tally Agentic API (MCP Server)...")
