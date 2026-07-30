@@ -136,6 +136,13 @@ async def run_batch_regression():
                     if "'" not in sql_filter:
                         sql_filter = re.sub(r'(?i)\s+\b(ASC|DESC)\b', '', sql_filter).strip()
                     sql_filter = re.sub(r'\bCAST\(', 'TRY_CAST(', sql_filter)
+                    # Auto-wrap bare numeric columns so comparisons like
+                    # "CLOSINGVALUE > 0" don't hit VARCHAR binder errors.
+                    sql_filter = re.sub(
+                        r'(?<!CAST\()\b(BILLCL|BILLOVERDUE|CLOSINGDR|CLOSINGCR|CLOSINGVALUE|CLOSINGQTY)\b',
+                        r'TRY_CAST(\1 AS FLOAT)',
+                        sql_filter,
+                    )
                 arrow_table = pa.Table.from_pylist(tally_data)
                 duckdb.register('arrow_table', arrow_table)
                 # Detect schema from the unified Arrow column set (NOT tally_data[0]:
@@ -205,8 +212,12 @@ async def run_batch_regression():
                 final_rel.to_csv("analytical_report.csv")
                 
                 if show_table:
+                    # Cap the preview: a full 1000+ row table would flood the LLM
+                    # context if the report string re-enters a reasoning step.
+                    PREVIEW_ROWS = 50
                     preview_rel = duckdb.query(query)
-                    rep += f"\n**Preview ({total_count} records):**\n" + tabulate(preview_rel.fetchall(), headers=preview_rel.columns, tablefmt='github')
+                    preview_rows = preview_rel.fetchmany(PREVIEW_ROWS)
+                    rep += f"\n**Preview (top {len(preview_rows)} of {total_count} records - full data in CSV):**\n" + tabulate(preview_rows, headers=preview_rel.columns, tablefmt='github')
                 return rep
 
             agent_tools.append(generate_analytical_report)
@@ -289,6 +300,7 @@ async def run_batch_regression():
                 context += "\n# - If the user asks for 'as of', 'till', or 'before': sql_filter=\"strptime(BILLDATE, '%d-%b-%y') <= strptime('1-Jun-24', '%d-%b-%y')\""
                 context += "\n# - If the user asks for 'between' dates: sql_filter=\"strptime(BILLDATE, '%d-%b-%y') >= strptime('1-Apr-24', '%d-%b-%y') AND strptime(BILLDATE, '%d-%b-%y') <= strptime('30-Apr-24', '%d-%b-%y')\""
                 context += "\n# - If the user asks for an amount (e.g. less than 5000): sql_filter=\"ABS(CAST(BILLCL AS FLOAT)) < 5000\""
+                context += "\n# - If the user asks about overdue days/age (e.g. overdue beyond 30 days): sql_filter=\"TRY_CAST(BILLOVERDUE AS INT) > 30\". BILLOVERDUE is ALREADY the number of days overdue - NEVER compute date differences yourself!"
                 context += "\n# CRITICAL: DO NOT call strptime() in Python! It is a DuckDB function that goes inside the sql_filter=\"\" string!"
                 context += "\n# Return the report IMMEDIATELY using final_answer()."
                 context += "\n# If the user asks for 'top 2' or a specific number of bills, replace limit=None with limit=N (e.g., limit=2)."
