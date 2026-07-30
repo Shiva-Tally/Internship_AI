@@ -134,12 +134,21 @@ async def setup_mcp_and_run_agent():
                         show_table: Whether to return the preview table in the final output. Set to False if user only wants total amounts.
                         limit: Optional integer to limit the number of records returned (e.g. for "top 2", limit=2).
                     """
+                    import re
                     import duckdb
                     import pyarrow as pa
                     from tabulate import tabulate
                     
                     if not tally_data:
                         return "No pending bills found."
+                    
+                    # Deterministic sanitizer: small LLMs sometimes emit sorting syntax
+                    # inside the WHERE filter, or plain CAST that crashes on '' values.
+                    if sql_filter:
+                        sql_filter = re.sub(r'(?i)\bORDER\s+BY\b.*$', '', sql_filter).strip()
+                        if "'" not in sql_filter:
+                            sql_filter = re.sub(r'(?i)\s+\b(ASC|DESC)\b', '', sql_filter).strip()
+                        sql_filter = re.sub(r'\bCAST\(', 'TRY_CAST(', sql_filter)
                         
                     print(f"\n[DEBUG] Number of records received from Tally MCP: {len(tally_data)}")
                     
@@ -322,7 +331,8 @@ async def setup_mcp_and_run_agent():
                             context += "\n```"
                             context += "\nEnsure you pass the correct arguments. Never inject JSON directly into SQL."
                             context += "\nCRITICAL: Write Step 1, Step 2, AND final_answer(report) together in ONE single code block. NEVER stop after Step 1. NEVER print(result) - the raw data is huge and printing it will crash the system."
-                            context += "\nSCHEMA HINT (Options A/B/C - bills): Keys are: BILLDATE, BILLREF, BILLPARTY, BILLCL, BILLDUE, BILLOVERDUE."
+                            context += "\nSORTING RULE: sql_filter is ONLY a WHERE condition. NEVER put ORDER BY, ASC, or DESC inside sql_filter! Results are ALREADY sorted (bills by overdue age, stock by value). For 'top N' or 'highest/oldest N', just set limit=N."
+                            context += "\nSCHEMA HINT (Options A/B/C - bills): Keys are: BILLDATE, BILLREF, BILLPARTY, BILLCL, BILLDUE, BILLOVERDUE. NEVER use CLOSINGDR, CLOSINGCR, or CLOSINGVALUE with Options A/B/C."
                             context += "\nSCHEMA HINT (Option D - trial balance): Keys are ONLY: ACCOUNTNAME, CLOSINGDR, CLOSINGCR (empty string = zero). Amount filter example: sql_filter=\"TRY_CAST(CLOSINGDR AS FLOAT) > 10000\". NEVER use BILLDATE, BILLCL, or strptime() with Option D!"
                             context += "\nSCHEMA HINT (Option E - stock): Keys are ONLY: STOCKITEM, CLOSINGQTY, CLOSINGUNIT, CLOSINGRATE, CLOSINGVALUE. Value filter example: sql_filter=\"TRY_CAST(CLOSINGVALUE AS FLOAT) > 5000\". Quantity filter example: sql_filter=\"TRY_CAST(CLOSINGQTY AS FLOAT) < 100\". NEVER use BILLDATE, BILLCL, or strptime() with Option E!"
                             context += "\nDATE FORMAT RULE: For days 1-9, you MUST use exactly ONE digit. Example for 1st April: '1-Apr-24'. Example for 1st Oct: '1-Oct-24'."
