@@ -143,9 +143,27 @@ def test_get_stock_summary_parses_and_remaps(monkeypatch):
     assert len(rows) == 2
     assert rows[0] == {
         "STOCKITEM": "Caustic Soda",
-        "CLOSINGQTY": "120 kg",
+        "CLOSINGQTY": "120",
+        "CLOSINGUNIT": "kg",
         "CLOSINGRATE": "55.00/kg",
         "CLOSINGVALUE": "6600.00",
     }
     assert rows[1]["STOCKITEM"] == "Soda Ash"
+    assert rows[1]["CLOSINGQTY"] == "40"
     assert rows[1]["CLOSINGVALUE"] == "1300.00"
+
+
+def test_get_stock_summary_handles_missing_qty(monkeypatch):
+    xml = """
+    <ENVELOPE>
+      <DSPACCNAME><DSPDISPNAME>Ghost Item</DSPDISPNAME></DSPACCNAME>
+      <DSPSTKINFO><DSPSTKCL>
+        <DSPCLAMT><DSPCLAMTA>99.00</DSPCLAMTA></DSPCLAMT>
+      </DSPSTKCL></DSPSTKINFO>
+    </ENVELOPE>
+    """
+    monkeypatch.setattr(mcp_server.tally_connector, "execute_read_only_report", lambda *a: xml)
+    rows = mcp_server.get_stock_summary()
+    assert rows[0]["CLOSINGQTY"] == ""
+    assert rows[0]["CLOSINGUNIT"] == ""
+    assert rows[0]["CLOSINGVALUE"] == "99.00"

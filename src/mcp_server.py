@@ -154,7 +154,8 @@ def get_stock_summary(port: int = 9000, company_name: str = "Modi Chemplast Mate
     Fetches the Stock Summary (closing Quantity/Rate/Value per stock item or group).
     to_date is an OPTIONAL Tally-format 'as of' date string (e.g. '31-Mar-25');
     when omitted, Tally uses the company's current period.
-    Returns a JSON array of rows with keys: STOCKITEM, CLOSINGQTY, CLOSINGRATE, CLOSINGVALUE.
+    Returns a JSON array of rows with keys: STOCKITEM, CLOSINGQTY (numeric string),
+    CLOSINGUNIT, CLOSINGRATE, CLOSINGVALUE.
     """
     static_vars = {"SVCOMPANY": company_name}
     if to_date:
@@ -169,7 +170,20 @@ def get_stock_summary(port: int = 9000, company_name: str = "Modi Chemplast Mate
         "DSPCLRATE": "CLOSINGRATE",
         "DSPCLAMTA": "CLOSINGVALUE",
     }
-    return remap_record_keys(records, key_map)
+    rows = remap_record_keys(records, key_map)
+    
+    # Tally emits quantity as '120 kg'. Split into a castable number and a unit
+    # so DuckDB filters like TRY_CAST(CLOSINGQTY AS FLOAT) work.
+    for row in rows:
+        qty = row.get("CLOSINGQTY", "")
+        num, _, unit = qty.partition(" ")
+        try:
+            float(num)
+            row["CLOSINGQTY"] = num
+            row["CLOSINGUNIT"] = unit
+        except ValueError:
+            row["CLOSINGUNIT"] = ""
+    return rows
 
 if __name__ == "__main__":
     logger.info("Starting Tally Agentic API (MCP Server)...")

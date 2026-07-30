@@ -23,6 +23,23 @@ except ImportError:
 
 logging.basicConfig(level=logging.WARNING)
 
+
+class TallyRecords(list):
+    """
+    A list of Tally record dicts with a compact repr.
+    Prevents smolagents from echoing the raw bill array back into the LLM
+    context (which overflows the context window on 1000+ bill datasets).
+    """
+    def __repr__(self):
+        if not self:
+            return "[]"
+        keys = list(self[0].keys())
+        return (f"<TallyRecords: {len(self)} records, columns={keys}. "
+                "Pass this variable straight into generate_analytical_report - do NOT print it.>")
+
+    __str__ = __repr__
+
+
 async def run_batch_regression():
     excel_path = "queries_analyzed.xlsx"
     df = pd.read_excel(excel_path)
@@ -76,8 +93,8 @@ async def run_batch_regression():
                         except:
                             try: parsed.append(json.loads(chunk))
                             except: parsed.append(chunk)
-                    if len(parsed) == 1 and isinstance(parsed[0], list): return parsed[0]
-                    return parsed
+                    if len(parsed) == 1 and isinstance(parsed[0], list): return TallyRecords(parsed[0])
+                    return TallyRecords(parsed)
 
             # Register tools
             from smolagents.tools import Tool
@@ -113,54 +130,68 @@ async def run_batch_regression():
                 if not tally_data: return "No pending bills found."
                 arrow_table = pa.Table.from_pylist(tally_data)
                 duckdb.register('arrow_table', arrow_table)
-                keys = list(tally_data[0].keys())
+                # Detect schema from the unified Arrow column set (NOT tally_data[0]:
+                # bill records are not guaranteed to share identical keys).
+                keys = set(arrow_table.column_names)
                 
                 if 'BILLCL' in keys:
                     base_query = "SELECT BILLDATE as Date, BILLDUE as 'Due Date', BILLREF as 'Bill Name', BILLCL as Amount, BILLOVERDUE as Age FROM arrow_table"
                     if sql_filter:
                         sql_filter = f"({sql_filter}) OR BILLREF = 'On Account'"
                         base_query += f" WHERE {sql_filter}"
-                    query = base_query + " ORDER BY CAST(BILLOVERDUE AS INT) DESC"
+                    query = base_query + " ORDER BY TRY_CAST(BILLOVERDUE AS INT) DESC NULLS LAST"
                     if limit: query += f" LIMIT {limit}"
                     
                     if sql_filter:
-                        total_out = duckdb.query(f'SELECT SUM(CAST(BILLCL AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
+                        total_out = duckdb.query(f'SELECT SUM(TRY_CAST(BILLCL AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
                         total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
                     else:
-                        total_out = duckdb.query('SELECT SUM(CAST(BILLCL AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
+                        total_out = duckdb.query('SELECT SUM(TRY_CAST(BILLCL AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
                         total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
                         
                     rep = f"### Analytical Report (Port 9000)\n**Total Outstanding:** Rs. {total_out:,.2f} (across {total_count} bills)\n"
                     
                 elif 'CLOSINGDR' in keys:
+                    # Trial Balance Schema (empty strings mean zero -> TRY_CAST)
                     base_query = "SELECT ACCOUNTNAME as Account, CLOSINGDR as 'Debit', CLOSINGCR as 'Credit' FROM arrow_table"
+                    if sql_filter:
+                        base_query += f" WHERE {sql_filter}"
+                    query = base_query + " ORDER BY COALESCE(TRY_CAST(CLOSINGDR AS FLOAT), TRY_CAST(CLOSINGCR AS FLOAT)) DESC NULLS LAST"
+                    if limit: query += f" LIMIT {limit}"
+                    
+                    where = f" WHERE {sql_filter}" if sql_filter else ""
+                    total_dr = duckdb.query(f'SELECT SUM(TRY_CAST(CLOSINGDR AS FLOAT)) FROM arrow_table{where}').fetchone()[0] or 0.0
+                    total_cr = duckdb.query(f'SELECT SUM(TRY_CAST(CLOSINGCR AS FLOAT)) FROM arrow_table{where}').fetchone()[0] or 0.0
+                    total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table{where}').fetchone()[0]
+                        
+                    rep = f"### Trial Balance Report (Port 9000)\n**Total Debit:** Rs. {total_dr:,.2f} | **Total Credit:** Rs. {total_cr:,.2f} (across {total_count} accounts)\n"
+                    
+                elif 'CLOSINGVALUE' in keys:
+                    # Stock Summary Schema (empty strings mean zero -> TRY_CAST)
+                    base_query = "SELECT STOCKITEM as Item, CLOSINGQTY as Qty, CLOSINGUNIT as Unit, CLOSINGRATE as Rate, CLOSINGVALUE as Value FROM arrow_table"
+                    if sql_filter:
+                        base_query += f" WHERE {sql_filter}"
+                    query = base_query + " ORDER BY ABS(TRY_CAST(CLOSINGVALUE AS FLOAT)) DESC NULLS LAST"
+                    if limit: query += f" LIMIT {limit}"
+                    
+                    if sql_filter:
+                        total_out = duckdb.query(f'SELECT SUM(TRY_CAST(CLOSINGVALUE AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
+                        total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
+                    else:
+                        total_out = duckdb.query('SELECT SUM(TRY_CAST(CLOSINGVALUE AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
+                        total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
+                        
+                    rep = f"### Stock Summary Report (Port 9000)\n**Total Stock Value:** Rs. {total_out:,.2f} (across {total_count} items)\n"
+                
+                else:
+                    # Unknown schema fallback: never crash with an undefined query
+                    base_query = "SELECT * FROM arrow_table"
                     if sql_filter:
                         base_query += f" WHERE {sql_filter}"
                     query = base_query
                     if limit: query += f" LIMIT {limit}"
-                    
-                    if sql_filter:
-                        total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
-                    else:
-                        total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
-                        
-                    rep = f"### Trial Balance Report (Port 9000)\n**Total Accounts:** {total_count}\n"
-                    
-                elif 'CLOSINGVALUE' in keys:
-                    base_query = "SELECT STOCKITEM as Item, CLOSINGQTY as Qty, CLOSINGRATE as Rate, CLOSINGVALUE as Value FROM arrow_table"
-                    if sql_filter:
-                        base_query += f" WHERE {sql_filter}"
-                    query = base_query + " ORDER BY ABS(CAST(CLOSINGVALUE AS FLOAT)) DESC"
-                    if limit: query += f" LIMIT {limit}"
-                    
-                    if sql_filter:
-                        total_out = duckdb.query(f'SELECT SUM(CAST(CLOSINGVALUE AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
-                        total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
-                    else:
-                        total_out = duckdb.query('SELECT SUM(CAST(CLOSINGVALUE AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
-                        total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
-                        
-                    rep = f"### Stock Summary Report (Port 9000)\n**Total Stock Value:** Rs. {total_out:,.2f} (across {total_count} items)\n"
+                    total_count = duckdb.query(f"SELECT COUNT(*) FROM ({base_query})").fetchone()[0]
+                    rep = f"### Data Report (Port 9000)\n**Total Records:** {total_count}\n"
                 
                 final_rel = duckdb.query(query)
                 final_rel.to_csv("analytical_report.csv")
@@ -256,13 +287,27 @@ async def run_batch_regression():
                 context += "\nreport = CHOOSE_YOUR_OPTION_X_OR_Y_HERE"
                 context += "\nfinal_answer(report)"
                 context += "\n```"
+                # Keep these trailing rules IDENTICAL to src/agent.py so the suite
+                # tests the exact production prompt.
+                context += "\nEnsure you pass the correct arguments. Never inject JSON directly into SQL."
+                context += "\nCRITICAL: Write Step 1, Step 2, AND final_answer(report) together in ONE single code block. NEVER stop after Step 1. NEVER print(result) - the raw data is huge and printing it will crash the system."
+                context += "\nSCHEMA HINT (Options A/B/C - bills): Keys are: BILLDATE, BILLREF, BILLPARTY, BILLCL, BILLDUE, BILLOVERDUE."
+                context += "\nSCHEMA HINT (Option D - trial balance): Keys are ONLY: ACCOUNTNAME, CLOSINGDR, CLOSINGCR (empty string = zero). Amount filter example: sql_filter=\"TRY_CAST(CLOSINGDR AS FLOAT) > 10000\". NEVER use BILLDATE, BILLCL, or strptime() with Option D!"
+                context += "\nSCHEMA HINT (Option E - stock): Keys are ONLY: STOCKITEM, CLOSINGQTY, CLOSINGUNIT, CLOSINGRATE, CLOSINGVALUE. Value filter example: sql_filter=\"TRY_CAST(CLOSINGVALUE AS FLOAT) > 5000\". Quantity filter example: sql_filter=\"TRY_CAST(CLOSINGQTY AS FLOAT) < 100\". NEVER use BILLDATE, BILLCL, or strptime() with Option E!"
+                context += "\nDATE FORMAT RULE: For days 1-9, you MUST use exactly ONE digit. Example for 1st April: '1-Apr-24'. Example for 1st Oct: '1-Oct-24'."
+                context += "\nCRITICAL SQL RULE: Tally amounts (BILLCL) can be NEGATIVE. You MUST ALWAYS wrap CAST(BILLCL AS FLOAT) in ABS() when comparing amounts! (e.g. ABS(CAST(BILLCL AS FLOAT)) > X)."
+                context += "\nCRITICAL SQL RULE 2: NEVER compare BILLDATE directly to a string! ALWAYS use strptime(BILLDATE, '%d-%b-%y') for the left side of the comparison! Example: strptime(BILLDATE, '%d-%b-%y') = strptime('1-Oct-24', '%d-%b-%y'). Use exactly ONE equals sign (=), NEVER ==. Do NOT start the string with 'AND' unless joining multiple conditions!"
+                context += "\nOUTPUT FORMAT RULE: The generate_analytical_report tool already formats the output perfectly. DO NOT try to parse the CSV or rewrite the table yourself. Just pass the output into final_answer()."
 
                 status = "SUCCESS"
                 actual_output = ""
                 error_msg = ""
                 
                 try:
-                    res = agent.run(user_input + context)
+                    # Run the agent in a worker thread: the MCP tool wrapper blocks on
+                    # run_coroutine_threadsafe(...).result(), which deadlocks the event
+                    # loop if agent.run executes on the loop thread itself.
+                    res = await asyncio.to_thread(agent.run, user_input + context)
                     actual_output = str(res)
                 except Exception as e:
                     status = "FAILED"
