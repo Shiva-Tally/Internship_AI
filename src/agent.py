@@ -126,35 +126,75 @@ async def setup_mcp_and_run_agent():
                     arrow_table = pa.Table.from_pylist(tally_data)
                     duckdb.register('arrow_table', arrow_table)
                     
-                    base_query = "SELECT BILLDATE as Date, BILLDUE as 'Due Date', BILLREF as 'Bill Name', BILLCL as Amount, BILLOVERDUE as Age FROM arrow_table"
-                    if sql_filter:
-                        sql_filter = f"({sql_filter}) OR BILLREF = 'On Account'"
-                        base_query += f" WHERE {sql_filter}"
-                    query = base_query + " ORDER BY CAST(BILLOVERDUE AS INT) DESC"
-                    if limit:
-                        query += f" LIMIT {limit}"
+                    keys = list(tally_data[0].keys())
                     
-                    if sql_filter:
-                        total_out = duckdb.query(f'SELECT SUM(CAST(BILLCL AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
-                        total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
-                    else:
-                        total_out = duckdb.query('SELECT SUM(CAST(BILLCL AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
-                        total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
+                    if 'BILLCL' in keys:
+                        # Bills Schema
+                        base_query = "SELECT BILLDATE as Date, BILLDUE as 'Due Date', BILLREF as 'Bill Name', BILLCL as Amount, BILLOVERDUE as Age FROM arrow_table"
+                        if sql_filter:
+                            sql_filter = f"({sql_filter}) OR BILLREF = 'On Account'"
+                            base_query += f" WHERE {sql_filter}"
+                        query = base_query + " ORDER BY CAST(BILLOVERDUE AS INT) DESC"
+                        if limit:
+                            query += f" LIMIT {limit}"
+                        
+                        if sql_filter:
+                            total_out = duckdb.query(f'SELECT SUM(CAST(BILLCL AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
+                            total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
+                        else:
+                            total_out = duckdb.query('SELECT SUM(CAST(BILLCL AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
+                            total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
+                            
+                        report = f"### Analytical Report (Port 9000)\n"
+                        report += f"**Total Outstanding:** Rs. {total_out:,.2f} (across {total_count} bills)\n"
+                        
+                    elif 'CLOSINGDR' in keys:
+                        # Trial Balance Schema
+                        base_query = "SELECT ACCOUNTNAME as Account, CLOSINGDR as 'Debit', CLOSINGCR as 'Credit' FROM arrow_table"
+                        if sql_filter:
+                            base_query += f" WHERE {sql_filter}"
+                        query = base_query
+                        if limit:
+                            query += f" LIMIT {limit}"
+                            
+                        if sql_filter:
+                            total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
+                        else:
+                            total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
+                            
+                        report = f"### Trial Balance Report (Port 9000)\n"
+                        report += f"**Total Accounts:** {total_count}\n"
+                        
+                    elif 'CLOSINGVALUE' in keys:
+                        # Stock Summary Schema
+                        base_query = "SELECT STOCKITEM as Item, CLOSINGQTY as Qty, CLOSINGRATE as Rate, CLOSINGVALUE as Value FROM arrow_table"
+                        if sql_filter:
+                            base_query += f" WHERE {sql_filter}"
+                        query = base_query + " ORDER BY ABS(CAST(CLOSINGVALUE AS FLOAT)) DESC"
+                        if limit:
+                            query += f" LIMIT {limit}"
+                            
+                        if sql_filter:
+                            total_out = duckdb.query(f'SELECT SUM(CAST(CLOSINGVALUE AS FLOAT)) FROM arrow_table WHERE {sql_filter}').fetchone()[0] or 0.0
+                            total_count = duckdb.query(f'SELECT COUNT(*) FROM arrow_table WHERE {sql_filter}').fetchone()[0]
+                        else:
+                            total_out = duckdb.query('SELECT SUM(CAST(CLOSINGVALUE AS FLOAT)) FROM arrow_table').fetchone()[0] or 0.0
+                            total_count = duckdb.query('SELECT COUNT(*) FROM arrow_table').fetchone()[0]
+                            
+                        report = f"### Stock Summary Report (Port 9000)\n"
+                        report += f"**Total Stock Value:** Rs. {total_out:,.2f} (across {total_count} items)\n"
                     
                     final_rel = duckdb.query(query)
                     
-                    # Export full data to CSV so the user can see all 1289 bills
-                    csv_path = "bills_payable_report.csv"
+                    # Export full data to CSV
+                    csv_path = "analytical_report.csv"
                     final_rel.to_csv(csv_path)
                     
-                    report = f"### Analytical Report (Port 9000)\n"
-                    report += f"**Total Outstanding:** Rs. {total_out:,.2f} (across {total_count} bills)\n"
                     report += f"**Full Report Saved To:** `{csv_path}`\n\n"
                     
                     if show_table:
-                        # Generate the full table preview
                         preview_rel = duckdb.query(query)
-                        report += f"**All Pending Bills Preview ({total_count}):**\n"
+                        report += f"**Preview ({total_count} records):**\n"
                         report += tabulate(preview_rel.fetchall(), headers=preview_rel.columns, tablefmt='github')
                     
                     return report
@@ -216,14 +256,18 @@ async def setup_mcp_and_run_agent():
                             
                             context += "\nCRITICAL RULE: Our LLM is small, so you MUST use this exact code structure to process data (do not deviate):"
                             context += "\n```python"
-                            context += "\n# 1. Fetch data. YOU MUST CHOOSE EXACTLY ONE OF THESE 3 OPTIONS AND COPY IT EXACTLY:"
+                            context += "\n# 1. Fetch data. YOU MUST CHOOSE EXACTLY ONE OF THESE 5 OPTIONS AND COPY IT EXACTLY:"
                             context += "\n# Option A (For general payable bills):"
                             context += "\n# result = get_bills_payable(arguments={})"
                             context += "\n# Option B (For general receivable/sales bills):"
                             context += "\n# result = get_bills_receivable(arguments={})"
                             context += "\n# Option C (For a specific Person/Company):"
                             context += "\n# result = get_ledger_outstandings(arguments={'ledger_name': 'Company Name'})"
-                            context += "\n# FATAL WARNING: Do NOT put filters, amount, or dates inside arguments. ALWAYS use Option A, B, or C exactly as written."
+                            context += "\n# Option D (For Trial Balance / Account balances):"
+                            context += "\n# result = get_trial_balance(arguments={})"
+                            context += "\n# Option E (For Stock Summary / Inventory):"
+                            context += "\n# result = get_stock_summary(arguments={})"
+                            context += "\n# FATAL WARNING: Do NOT put filters, amount, or dates inside arguments. ALWAYS use Option A, B, C, D, or E exactly as written."
                             context += "\nresult = CHOOSE_YOUR_TOOL_HERE"
                             context += "\n# 2. Generate Report. YOU MUST CHOOSE EXACTLY ONE OF THESE 2 OPTIONS AND COPY IT EXACTLY:"
                             context += "\n# Option X (If user asks 'What is', 'What are', or 'total' -> they only want the final number):"
