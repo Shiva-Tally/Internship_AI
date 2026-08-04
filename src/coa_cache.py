@@ -159,11 +159,16 @@ def get_all_ledgers(db_path: str = DEFAULT_DB_PATH) -> List[str]:
         return [row[0] for row in cursor.fetchall()]
 
 def get_all_stock_items(db_path: str = DEFAULT_DB_PATH) -> List[str]:
-    """Retrieves all stock item names from the cache."""
+    """Retrieves all stock item names and unique parent group names from the cache."""
     with closing(get_connection(db_path)) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM stock_items")
-        return [row[0] for row in cursor.fetchall()]
+        items = [row[0] for row in cursor.fetchall()]
+        
+        cursor.execute("SELECT DISTINCT parent_group FROM stock_items WHERE parent_group IS NOT NULL AND parent_group != ''")
+        groups = [row[0] for row in cursor.fetchall()]
+        
+        return list(set(items + groups))
 
 def get_all_groups(db_path: str = DEFAULT_DB_PATH) -> List[str]:
     """Retrieves all group names from the cache."""

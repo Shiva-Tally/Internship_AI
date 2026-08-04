@@ -160,6 +160,8 @@ def build_context(user_input: str, ledgers: List[str], router=None) -> str:
     context += "\n# report = generate_analytical_report(tally_data=result, sql_filter=\"YOUR_SQL_FILTER_HERE\", show_table=False, limit=None)"
     context += "\n# Option Y (If user asks 'Show me', 'List', 'Which' -> they want the full table of bills):"
     context += "\n# report = generate_analytical_report(tally_data=result, sql_filter=\"YOUR_SQL_FILTER_HERE\", show_table=True, limit=None)"
+    context += "\n# Option Z (If user asks for 'oldest', 'top', or 'first' -> they only want 1 record. Do NOT use age filters for 'oldest'!):"
+    context += "\n# report = generate_analytical_report(tally_data=result, sql_filter=\"\", show_table=True, limit=1)"
     context += "\n# You MUST put ALL your date and amount filters inside the DuckDB YOUR_SQL_FILTER_HERE string! Use BILLCL for amount (e.g. ABS(CAST(BILLCL AS FLOAT)) > 5000)!"
     context += "\n# CRITICAL: If you put filters in arguments={}, they will be IGNORED! You MUST put them in sql_filter!"
     context += "\n# - If the user asks for exactly one date (e.g. 'on 28th June'): sql_filter=\"strptime(BILLDATE, '%d-%b-%y') = strptime('28-Jun-24', '%d-%b-%y')\""

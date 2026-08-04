@@ -125,14 +125,14 @@ def get_group_outstandings(group_name: str, port: int = 9000, company_name: str 
     return parse_tally_report_to_json(xml_res)
 
 @mcp.tool()
-def get_trial_balance(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", from_date: str = "", to_date: str = "") -> List[Dict[str, str]]:
+def get_trial_balance(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", from_date: str = "1-Apr-2024", to_date: str = "31-Mar-2026") -> List[Dict[str, str]]:
     """
     Fetches the Trial Balance (closing Debit/Credit per account group) for a period.
     from_date/to_date are OPTIONAL Tally-format date strings (e.g. '1-Apr-24');
     when omitted, Tally uses the company's current period.
     Returns a JSON array of rows with keys: ACCOUNTNAME, CLOSINGDR, CLOSINGCR.
     """
-    static_vars = {"SVCOMPANY": company_name}
+    static_vars = {"SVCOMPANY": company_name, "EXPLODEFLAG": "Yes"}
     if from_date:
         static_vars["SVFROMDATE"] = from_date
     if to_date:
@@ -149,15 +149,20 @@ def get_trial_balance(port: int = 9000, company_name: str = "Modi Chemplast Mate
     return remap_record_keys(records, key_map)
 
 @mcp.tool()
-def get_stock_summary(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", to_date: str = "") -> List[Dict[str, str]]:
+def get_stock_summary(port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", to_date: str = "31-Mar-2026", explode: bool = False, stock_group_name: Optional[str] = "") -> List[Dict[str, str]]:
     """
     Fetches the Stock Summary (closing Quantity/Rate/Value per stock item or group).
-    to_date is an OPTIONAL Tally-format 'as of' date string (e.g. '31-Mar-25');
-    when omitted, Tally uses the company's current period.
+    to_date is an OPTIONAL Tally-format 'as of' date string (e.g. '31-Mar-25').
+    explode=True expands stock groups to show individual stock items.
+    stock_group_name filters the report to ONLY show items inside that specific group.
     Returns a JSON array of rows with keys: STOCKITEM, CLOSINGQTY (numeric string),
     CLOSINGUNIT, CLOSINGRATE, CLOSINGVALUE.
     """
     static_vars = {"SVCOMPANY": company_name}
+    if explode:
+        static_vars["EXPLODEFLAG"] = "Yes"
+    if stock_group_name:
+        static_vars["STOCKGROUPNAME"] = stock_group_name
     if to_date:
         static_vars["SVTODATE"] = to_date
     xml_res = tally_connector.execute_read_only_report(port, "Stock Summary", static_vars)
@@ -184,6 +189,59 @@ def get_stock_summary(port: int = 9000, company_name: str = "Modi Chemplast Mate
         except ValueError:
             row["CLOSINGUNIT"] = ""
     return rows
+
+@mcp.tool()
+def get_stock_item_monthly_summary(stock_item_name: str, port: int = 9000, company_name: str = "Modi Chemplast Materials Pvt Ltd", from_date: str = "20240401", to_date: str = "20260331") -> List[Dict[str, str]]:
+    """
+    Fetches the month-by-month Inwards, Outwards, and Closing balances for a SPECIFIC stock item.
+    Returns a list of dictionaries where each dictionary represents a single month (e.g., April, May).
+    """
+    key_map = {
+        "DSPPERIOD": "MONTH",
+        "DSPINQTY": "INWARDQTY",
+        "DSPDRAMTA": "INWARDVALUE",
+        "DSPOUTQTY": "OUTWARDQTY",
+        "DSPNETTCRAMTA": "OUTWARDVALUE",
+        "DSPCLQTY": "CLOSINGQTY",
+        "DSPCLAMTA": "CLOSINGVALUE",
+    }
+    
+    static_vars = {
+        "SVCOMPANY": company_name,
+        "STOCKITEMNAME": stock_item_name,
+        "EXPLODEFLAG": "Yes",
+        "SVFROMDATE": from_date,
+        "SVTODATE": to_date
+    }
+    
+    xml_res = tally_connector.execute_read_only_report(port, "Item Monthly Summary", static_vars)
+    # The monthly summary report repeats the DSPPERIOD tag for each month, so we use it as the start tag
+    records = parse_tally_report_to_json(xml_res, start_tags={'DSPPERIOD'})
+    
+    # Append the year to the month name programmatically based on from_date
+    if len(from_date) >= 4:
+        current_year = int(from_date[:4])
+        # Tally periods typically start in April (04) or similar.
+        months_order = {"January": 1, "February": 2, "March": 3, "April": 4, "May": 5, "June": 6, 
+                        "July": 7, "August": 8, "September": 9, "October": 10, "November": 11, "December": 12}
+        
+        last_month_num = int(from_date[4:6]) if len(from_date) >= 6 else 4
+        
+        for row in records:
+            month_name = row.get("DSPPERIOD", "")
+            if not month_name:
+                continue
+            month_num = months_order.get(month_name)
+            if month_num is None:
+                continue
+            # If the month rolls over backwards (e.g. Dec (12) -> Jan (1)), it's a new year
+            if month_num < last_month_num:
+                current_year += 1
+            last_month_num = month_num
+            
+            row["DSPPERIOD"] = f"{month_name} {current_year}"
+
+    return remap_record_keys(records, key_map)
 
 if __name__ == "__main__":
     logger.info("Starting Tally Agentic API (MCP Server)...")
