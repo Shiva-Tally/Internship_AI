@@ -1,0 +1,20 @@
+# Cursor AI - Global Project Rules
+
+## 1. Project Identity & Architecture
+You are an expert Python AI Engineer tasked with refining a **Decoupled Agentic Architecture** for Tally Prime ERP. 
+* **The Orchestrator**: We use `smolagents.CodeAgent`. The LLM writes a 3-line Python script; it DOES NOT output JSON.
+* **The Database**: We use DuckDB + PyArrow for sub-millisecond, in-memory analytical processing.
+* **The Data Source**: We use a custom FastMCP server (`mcp_server.py`) to fetch XML from Tally Prime (Port 9000).
+
+## 2. STRICT ENGINEERING RULES (NEVER BREAK THESE)
+1. **No Context Overflow**: NEVER pass the raw JSON array from Tally back into the LLM context. You MUST register the data directly into DuckDB via PyArrow memory buffers.
+2. **The 'On Account' Safeguard**: Tally stores unadjusted floating balances with the name 'On Account' and future dates. Whenever you write DuckDB SQL date filters in `agent.py`, you MUST append `OR BILLREF = 'On Account'` so these balances are not filtered out.
+3. **Negative Amounts**: Tally stores payables/credits as negative numbers. DuckDB SQL filters for amounts MUST ALWAYS wrap the column in absolute value: `ABS(CAST(BILLCL AS FLOAT))`.
+4. **Date Parsing**: You must use DuckDB's `strptime()` for dates. Single-digit days MUST NOT have leading zeros (e.g., `strptime('1-Oct-24', '%d-%b-%y')`).
+5. **No Hallucinated Tools**: Do not invent new tools. We are strictly capping this project at exactly 6 MCP tools: `get_bills_payable`, `get_bills_receivable`, `get_ledger_outstandings`, `get_group_outstandings`, `get_trial_balance` (Planned), and `get_stock_summary` (Planned).
+
+## 3. Core Context Files
+Before making architectural changes, review these files in the root directory:
+* `chat.md` (The complete A-Z project history and technical decisions)
+* `v2_architecture_master_presentation.md` (The component breakdown)
+* `agent.py` (Pay special attention to the Prompt "Handcuffs" logic)

@@ -1,0 +1,89 @@
+STEP 1 : User gives the query 
+STEP 2 : RAG Grounding layer(coa_cache.py and intent_router.py)
+	
+	This query passes through these 2 processing filters
+	coa_cache.py queries a local SQLite database(coa_cache.db) containing all actual Chart of Accounts ledger names from Tally. It detects "aquatech" and injects a RAG hint into the prompt:
+[RAG Note: The exact Ledger Name exists in database: Aquatech System. ALWAYS use this exact name.]
+
+Semantic Intent Router(intent_router.py)
+The Problem: Small 3B LLMs get confused by complex business jargon.
+The Fix: Matches the prompt against a curated matrix of accounting query patterns and appends a category routing hint (e.g., [ROUTING Note: Maps to 'Ledger Outstandings']).
+
+The 3 Prompt Notes Added in Part 1:
+[RAG Note]: [RAG Note: The exact Ledger Names exist in the database: Aquatech System. ALWAYS use these exact names when calling tools.]
+Purpose: Locks the LLM to the official company name in Tally so it never guesses or misspells.
+
+[DATASET Note]: [DATASET Note: The TallyPrime dataset spans from 1st April 2024 to 1st Jan 2026. If the user mentions a date without a year (like '28th June'), you MUST append '-24' to the string! (e.g. '28-Jun-24', NEVER '28-Jun')]
+Purpose: Solves the "missing year" problem. If the user asks for "28th June", the LLM knows to convert it to '28-Jun-24'.
+
+[ROUTING Note]: [ROUTING Note: The user's query maps closely to Tally Report Category: 'Ledger Outstanding']
+(followed by: (Note: A Tally Category is a REPORT TYPE, not a person name. DO NOT use it as a ledger_name!))
+
+Purpose: Prevents the LLM from making stupid mistakes like passing ledger_name='Bills Payable'
+
+
+
+STEP 3: The LLM Orchestrator & Handcuffing Prompt System (agent.py)
+
+1. Local Model Connection 
+Model: tally-qwen-3b-custom.gguf running locally via llama_cpp.server on http://localhost:8000/v1.
+Why: 100% Data Privacy (enterprise Tally data never hits external cloud servers), and low latency.
+
+2) The Agent fetches Tools from MCP and make the custom Python script on the fly 
+Why is it made? 
+Most traditional AI systems use standard JSON Function Calling (where the LLM returns {"tool": "get_bills_payable", "args": {...}}).
+
+However, JSON function calling is inflexible:
+
+JSON cannot handle complex logic or sequence multiple function calls smoothly.
+JSON cannot pass custom DuckDB SQL queries safely into local data processing functions.
+By using Code-Agent Architecture (smolagents.CodeAgent), the LLM writes a live 3-line Python script instead of generating JSON
+
+Once the script reaches final_answer(report), the Python sandbox interpreter finishes execution and immediately garbage collects the script's local memory scope
+
+STEP 3: MCP AND Tally Connector
+It is responsible for talking directly to the local Tally Prime ERP application over local network sockets and turning Tally's messy XML data into clean JSON arrays.
+
+MCP creates a command to send to Tally Connector and then tally connector is going to make the XML for the XML communication and then fetch the data and give it back to the MCP, this is where XML is converted to JSON 
+The Problem: Tally Prime's XML output is notoriously messy—it dumps repeating sibling tags (<BILLDATE>, <BILLREF>, <BILLCL>) without wrapping them in clean parent <ROW> tags! Standard XML parsers fail on this structure.
+The Solution: We built a custom leaf-node state machine parser. It detects start-of-record tags (BILLDATE), groups all sub-elements until the next BILLDATE appears, and flattens them into a clean JSON array of dictionaries
+
+STEP 4: The DuckDB In-Memory Analytical Engine
+
+It takes the raw JSON array fetched from Tally by MCP and performs all filtering, sorting, aggregations, and formatting using DuckDB.
+
+1. PyArrow Zero-Copy Memory Registration
+The Problem: If a query returns 1,500 bills, passing 1,500 JSON dictionaries into the LLM context window will overflow token limits and crash the model.
+The Solution: We convert the JSON array into a PyArrow Table directly in memory and register it with DuckDB
+
+DuckDB can now execute SQL directly against RAM in sub-milliseconds without touching disk or sending data to the LLM
+SQL Aggregations & CSV Export 
+Calculations: Runs SUM(CAST(BILLCL AS FLOAT)) for exact monetary totals, COUNT(*) for bill counts, and ORDER BY CAST(BILLOVERDUE AS INT) DESC for age sorting.
+Full Data Export: Dumps the complete query output to a CSV file (bills_payable_report.csv) on disk so the user has a full audit log.
+
+
+DuckDB is an embeddable, in-memory columnar SQL database engine
+Embedded: It runs directly inside our Python process (import duckdb). It does not require installing or running a separate database server (like PostgreSQL or MySQL).
+Columnar Storage: Traditional databases store data row-by-row. DuckDB stores data column-by-column. This makes mathematical operations (SUM, COUNT, AVG, MAX) run at sub-millisecond speeds.
+
+Why are we using DuckDB in our Tally Architecture? 
+1)  LLMs are Terrible at Math; DuckDB is 100% Deterministic
+2)  Prevents LLM Context Window Overflow
+
+The smolagents framework intercepts final_answer(), closes the Python execution sandbox, and renders the polished Markdown string directly onto the user's chat screen
+
+Where smolagents is used in the Codebase
+1. OpenAIServerModel
+What it does: Acts as the LLM model driver.
+Why we use it: Connects smolagents to our local llama_cpp.server running tally-qwen-3b-custom.gguf on http://localhost:8000/v1. It flattens chat messages as text so small open-weights models can process them without crashing.
+2. Tool Class Inheritance (MCPToolWrapper)
+What it does: Converts FastMCP tools into smolagents-compatible Python tools.
+Why we use it: Inherits from smolagents.tools.Tool so that tools discovered from the FastMCP server (get_bills_payable, get_ledger_outstandings) can be invoked natively inside Python code blocks written by the LLM.
+
+3. @tool Decorator (generate_analytical_report)
+What it does: Registers our DuckDB analytical report generator function as an agentic tool.
+Why we use it: smolagents automatically parses the Python type hints (List[Dict], str, bool) and docstrings to generate an in-memory schema that the LLM understands.
+
+4. CodeAgent Sandbox Orchestrator
+What it does: The primary Agent Engine.
+Why we use it: Standard agent frameworks (like LangChain or AutoGen) use JSON function calling, which is rigid and prone to errors. CodeAgent allows the model to write executable 3-line Python scripts inside a local sandbox with authorized imports (duckdb, pyarrow, tabulate, json).
