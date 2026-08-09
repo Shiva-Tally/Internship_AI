@@ -38,7 +38,7 @@ class EntityResolutionError(Exception):
         super().__init__(message)
         self.suggestions = suggestions or []
 
-def resolve_entity(name: str, choices: List[str], threshold: float = 75.0, ambiguity_margin: float = 5.0) -> str:
+def resolve_entity(name: str, choices: List[str], threshold: float = 85.0, ambiguity_margin: float = 8.0) -> str:
     """
     Performs fuzzy matching on a target name against a list of valid choices.
     Uses token_set_ratio to handle subsets (e.g. "HDFC bank" -> "HDFC Bank Account") 
